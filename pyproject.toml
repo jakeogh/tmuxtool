@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tmuxtool"
-version = "1!0.0.1798150965"
+version = "1!0.0.1798151300"
 description = "python tmux launcher"
 authors = [
     { name = "Justin Keogh", email = "github.com@v6y.net" },
