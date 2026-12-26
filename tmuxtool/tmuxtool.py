@@ -205,9 +205,9 @@ class MultiPaneSession:
         return False
 
 
-def dead_sessions(server_name: str) -> list[str]:
-    """The sessions of server_name whose every pane's command has exited,
-    kept open by remain-on-exit."""
+def _session_states(server_name: str) -> tuple[set[str], set[str]]:
+    """The sessions of server_name with a pane whose command still runs,
+    and those with a pane kept open after its command exited."""
     try:
         panes = str(
             _tmux(
@@ -221,13 +221,26 @@ def dead_sessions(server_name: str) -> list[str]:
         ).splitlines()
     except hs.ErrorReturnCode_1 as e:
         if b"no server running" in e.stderr or b"error connecting to" in e.stderr:
-            return []
+            return set(), set()
         raise
     live: set[str] = set()
     dead: set[str] = set()
     for pane in panes:
         state, name = pane.split(" ", 1)
         (dead if state == "1" else live).add(name)
+    return live, dead
+
+
+def live_sessions(server_name: str) -> list[str]:
+    """The sessions of server_name with a command still running."""
+    live, _ = _session_states(server_name)
+    return sorted(live)
+
+
+def dead_sessions(server_name: str) -> list[str]:
+    """The sessions of server_name whose every pane's command has exited,
+    kept open by remain-on-exit."""
+    live, dead = _session_states(server_name)
     return sorted(dead - live)
 
 
