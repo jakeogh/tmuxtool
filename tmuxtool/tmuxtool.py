@@ -205,6 +205,32 @@ class MultiPaneSession:
         return False
 
 
+def dead_sessions(server_name: str) -> list[str]:
+    """The sessions of server_name whose every pane's command has exited,
+    kept open by remain-on-exit."""
+    try:
+        panes = str(
+            _tmux(
+                "-L",
+                server_name,
+                "list-panes",
+                "-a",
+                "-F",
+                "#{pane_dead} #{session_name}",
+            )
+        ).splitlines()
+    except hs.ErrorReturnCode_1 as e:
+        if b"no server running" in e.stderr or b"error connecting to" in e.stderr:
+            return []
+        raise
+    live: set[str] = set()
+    dead: set[str] = set()
+    for pane in panes:
+        state, name = pane.split(" ", 1)
+        (dead if state == "1" else live).add(name)
+    return sorted(dead - live)
+
+
 def launch_tmux(
     *,
     server_name: str,
@@ -509,3 +535,26 @@ def attach_prefix(
         simulate=simulate,
         all_at_once=all_at_once,
     )
+
+
+@cli.command("kill-dead")
+@click.argument("server_names", type=str, nargs=-1)
+@click.option("--simulate", is_flag=True)
+@click_add_options(click_global_options)
+@click.pass_context
+def kill_dead(
+    ctx: click.Context,
+    server_names: tuple[str, ...],
+    simulate: bool,
+    verbose_inf: bool,
+    dict_output: bool,
+    verbose: bool = False,
+) -> None:
+    """Kills the sessions of SERVER_NAMES, or of every running server,
+    whose commands have all exited, and prints each one."""
+    tvic(ctx=ctx, verbose=verbose, verbose_inf=verbose_inf, ic=ic)
+    for server in server_names or tuple(get_tmux_server_names()):
+        for name in dead_sessions(server):
+            print(server, name, flush=True)
+            if not simulate:
+                _tmux("-L", server, "kill-session", "-t", _exact(name))
