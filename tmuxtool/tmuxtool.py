@@ -2,7 +2,9 @@
 
 import logging
 import os
+import shlex
 import sys
+from collections.abc import Iterator
 from pathlib import Path
 from signal import SIG_DFL
 from signal import SIGPIPE
@@ -20,20 +22,98 @@ from clicktool import click_global_options
 from clicktool import tvic
 from eprint import eprint
 
+# a pane whose command fails stays open, so its last output can be read
+REMAIN_ON_EXIT = "failed"
+# keeps a new session alive until its pane is respawned with the command
+PLACEHOLDER = ("sleep", "infinity")
+
 _tmux = hs.Command("tmux")
 
 
-def in_tmux() -> None:
+def in_tmux() -> bool:
+    return "TMUX" in os.environ
+
+
+def _exact(session_name: str) -> str:
+    # a bare session target also matches a session whose name starts with it
+    return f"={session_name}"
+
+
+def _escape(arguments: tuple[str, ...] | list[str]) -> list[str]:
+    # tmux reads a lone ; argument as the end of a command
+    return ["\\;" if _ == ";" else _ for _ in arguments]
+
+
+def session_exists(server_name: str, session_name: str) -> bool:
     try:
-        print("os.environ['TMUX']:", os.environ["TMUX"])
-    except KeyError:
-        raise ValueError("start tmux!")
+        _tmux("-L", server_name, "has-session", "-t", _exact(session_name))
+    except hs.ErrorReturnCode_1:
+        return False
+    return True
+
+
+def _prepare_window(server_name: str, window: str, log: None | Path) -> None:
+    # done while the window holds the placeholder, so a command that exits
+    # at once is still kept open and logged
+    _tmux(
+        "-L",
+        server_name,
+        "set-option",
+        "-w",
+        "-t",
+        window,
+        "remain-on-exit",
+        REMAIN_ON_EXIT,
+    )
+    if log is not None:
+        log.parent.mkdir(parents=True, exist_ok=True)
+        _tmux(
+            "-L",
+            server_name,
+            "pipe-pane",
+            "-o",
+            "-t",
+            window,
+            f"cat >> {shlex.quote(log.as_posix())}",
+        )
+
+
+def _fill_window(server_name: str, window: str, command: tuple[str, ...]) -> None:
+    if not command:
+        raise ValueError("command cannot be empty")
+    _tmux("-L", server_name, "respawn-pane", "-k", "-t", window, *command)
+
+
+def _new_window_id(server_name: str, *args: str) -> str:
+    return str(
+        _tmux("-L", server_name, *args, "-P", "-F", "#{window_id}", *PLACEHOLDER)
+    ).strip()
+
+
+def start_session(
+    server_name: str,
+    session_name: str,
+    *command: str,
+    log: None | Path = None,
+) -> bool:
+    """Runs command in a new detached session on server_name, its pane kept
+    open if command fails, its output appended to log when given. False when
+    the session already exists."""
+    if session_exists(server_name, session_name):
+        return False
+    window = _new_window_id(server_name, "new-session", "-d", "-s", session_name)
+    _prepare_window(server_name, window, log)
+    _fill_window(server_name, window, command)
+    return True
 
 
 class MultiPaneSession:
-    # manage a tmux session with multiple panes:
-    #   with MultiPaneSession("myserver", "mysession", layout="tiled") as session:
-    #       session.add_pane("/usr/bin/greendb", "-c", "config.json", title="db1")
+    """A tmux session where each added command gets a window of its own,
+    kept open when the command fails:
+    with MultiPaneSession("myserver", "mysession") as session:
+        session.add_pane("/usr/bin/greendb", "-c", "config.json", title="db1")
+    """
+
     def __init__(
         self,
         server_name: str,
@@ -44,56 +124,30 @@ class MultiPaneSession:
         self.server_name = server_name
         self.session_name = session_name
         self.layout = layout
-        self.current_window: None | str = None
-        self.pane_count = 0
 
-        _tmux("-L", server_name, "start-server")
+        if force_new and session_exists(server_name, session_name):
+            _tmux("-L", server_name, "kill-session", "-t", _exact(session_name))
 
-        if force_new:
-            try:
-                _tmux("-L", server_name, "kill-session", "-t", session_name)
-            except hs.ErrorReturnCode:
-                pass  # session didn't exist
-
-        try:
-            _tmux("-L", server_name, "has-session", "-t", session_name)
-        except hs.ErrorReturnCode:
-            _tmux(
-                "-L",
-                server_name,
-                "new-session",
-                "-d",
-                "-s",
-                session_name,
-                "sleep",
-                "infinity",  # placeholder, replaced by first add_pane
+        # only a window this object made holds a placeholder; the first pane
+        # of a session that already ran is a live command
+        self.placeholder = not session_exists(server_name, session_name)
+        if self.placeholder:
+            self.current_window = _new_window_id(
+                server_name, "new-session", "-d", "-s", session_name
             )
-
-        _tmux(
-            "-L",
-            server_name,
-            "set-option",
-            "-t",
-            session_name,
-            "remain-on-exit",
-            "failed",
-        )
-
-        self.current_window = self._get_current_window()
-
-    def _get_current_window(self) -> str:
-        return str(
-            self._tmux(
-                "display-message",
-                "-t",
-                self.session_name,
-                "-p",
-                "#{window_id}",
-            )
-        ).strip()
-
-    def _tmux(self, *args):
-        return _tmux("-L", self.server_name, *args)
+            _prepare_window(server_name, self.current_window, None)
+        else:
+            self.current_window = str(
+                _tmux(
+                    "-L",
+                    server_name,
+                    "display-message",
+                    "-t",
+                    f"{_exact(session_name)}:",
+                    "-p",
+                    "#{window_id}",
+                )
+            ).strip()
 
     def add_pane(
         self,
@@ -101,75 +155,42 @@ class MultiPaneSession:
         title: None | str = None,
         window: None | str = None,
     ) -> str:
-        if not command:
-            raise ValueError("Command cannot be empty")
-
-        if window is None:
-            window = title or f"win-{self.pane_count}"
-
-        if self.pane_count == 0:
-            # first command replaces the placeholder pane
-            target = f"{self.session_name}:{self.current_window}.0"
-            self._tmux("respawn-pane", "-t", target, "-k", *command)
-            window_id = str(
-                self._tmux("display-message", "-t", target, "-p", "#{window_id}")
-            ).strip()
-            if title is not None:
-                self._tmux("rename-window", "-t", window_id, title)
-        else:
-            window_id = str(
-                self._tmux(
-                    "new-window",
-                    "-t",
-                    self.session_name,
-                    "-n",
-                    window,
-                    "-d",
-                    "-P",
-                    "-F",
-                    "#{window_id}",
-                    *command,
-                )
-            ).strip()
-
-        self.pane_count += 1
-        return window_id
-
-    def new_window(self, name: str) -> str:
-        window_id = str(
-            self._tmux(
-                "new-window",
+        """Runs command in the placeholder window, or else in a new window
+        named window, or title. Returns the window id."""
+        if not self.placeholder:
+            self.new_window(window or title)
+        _fill_window(self.server_name, self.current_window, command)
+        self.placeholder = False
+        if title is not None:
+            _tmux(
+                "-L",
+                self.server_name,
+                "rename-window",
                 "-t",
-                self.session_name,
-                "-n",
-                name,
-                "-d",
-                "-P",
-                "-F",
-                "#{window_id}",
-                "sleep",
-                "infinity",  # placeholder for first pane
+                self.current_window,
+                title,
             )
-        ).strip()
+        return self.current_window
 
-        self.current_window = name
-        self.pane_count = 0
-
-        return window_id
+    def new_window(self, name: None | str) -> str:
+        """Makes a placeholder window, which the next add_pane fills."""
+        args = ["new-window", "-d", "-t", f"{_exact(self.session_name)}:"]
+        if name is not None:
+            args += ["-n", name]
+        self.current_window = _new_window_id(self.server_name, *args)
+        _prepare_window(self.server_name, self.current_window, None)
+        self.placeholder = True
+        return self.current_window
 
     def apply_layout(self, layout: None | str = None) -> None:
-        layout_to_use = layout if layout is not None else self.layout
-
-        try:
-            self._tmux(
-                "select-layout",
-                "-t",
-                f"{self.session_name}:{self.current_window}",
-                layout_to_use,
-            )
-        except hs.ErrorReturnCode as e:
-            # layout can fail with certain pane counts, that's OK
-            ic(f"Layout application failed (might be OK): {e}")
+        _tmux(
+            "-L",
+            self.server_name,
+            "select-layout",
+            "-t",
+            self.current_window,
+            self.layout if layout is None else layout,
+        )
 
     def __enter__(self):
         return self
@@ -187,30 +208,24 @@ class MultiPaneSession:
 def launch_tmux(
     *,
     server_name: str,
-    arguments: list | tuple,
+    arguments: list[str] | tuple[str, ...],
 ) -> None:
-    assert isinstance(arguments, (list, tuple))
-    _tmux("-L", server_name, "start-server")
+    """tmux new-session -d with arguments on server_name, whose panes stay
+    open when their command fails."""
     _tmux(
         "-L",
         server_name,
+        "start-server",
+        ";",
         "set-option",
         "-g",
         "remain-on-exit",
-        "failed",
-    )
-
-    xterm_command = hs.Command("xterm").rebake(
-        "-e",
-        "tmux",
-        "-L",
-        server_name,
+        REMAIN_ON_EXIT,
+        ";",
         "new-session",
         "-d",
-        *arguments,
+        *_escape(arguments),
     )
-    ic(xterm_command)
-    xterm_command(_bg=True, _bg_exc=True)
 
 
 def list_tmux(
@@ -219,7 +234,7 @@ def list_tmux(
     show_command: bool,
     only_detached: bool,
     only_attached: bool,
-):
+) -> Iterator[str]:
     ic(server_name)
     maxone([only_attached, only_detached])
 
@@ -232,40 +247,46 @@ def list_tmux(
         server_name,
         "list-sessions",
         "-F",
-        '"#{session_created} #{session_name}: #{session_windows} windows (created #{t:session_created})#{?session_grouped, (group ,}#{session_group}#{?session_grouped,),} #{pane_title} #{?session_attached,(attached),}"',
+        "#{session_created} #{session_name}: #{session_windows} windows (created #{t:session_created})#{?session_grouped, (group ,}#{session_group}#{?session_grouped,),} #{pane_title} #{?session_attached,(attached),}",
     )
     if only_detached:
         tmux_command.bake("-f", "#{==:#{session_attached},0}")
     elif only_attached:
         tmux_command.bake("-f", "#{session_attached}")
 
-    _results = str(tmux_command()).strip().split("\n")
-
+    try:
+        _results = str(tmux_command()).splitlines()
+    except hs.ErrorReturnCode_1 as e:
+        # a named server that is not running has no sessions
+        if b"no server running" in e.stderr or b"error connecting to" in e.stderr:
+            return
+        raise
     for _result in _results:
+        if not _result:
+            continue
         ic(_result)
         yield _result
 
 
 def get_server_pids() -> list[int]:
-    server_pids = []
-    for proc in psutil.process_iter(["pid", "name"]):
-        if proc.info["name"] == "tmux: server":
-            server_pids.append(proc.info["pid"])
-
-    return server_pids
+    return [
+        proc.info["pid"]
+        for proc in psutil.process_iter(["pid", "name"])
+        if proc.info["name"] == "tmux: server"
+    ]
 
 
 def get_server_sockets() -> set[str]:
     server_pids = get_server_pids()
-    sockets = set()
-    for conn in psutil.net_connections(kind="unix"):
-        if conn.pid in server_pids:
-            if conn.laddr.startswith(f"/tmp/tmux-{os.getuid()}/"):
-                sockets.add(conn.laddr)
-    return sockets
+    socket_dir = f"/tmp/tmux-{os.getuid()}/"
+    return {
+        conn.laddr
+        for conn in psutil.net_connections(kind="unix")
+        if conn.pid in server_pids and conn.laddr.startswith(socket_dir)
+    }
 
 
-def get_tmux_server_names():
+def get_tmux_server_names() -> Iterator[str]:
     server_sockets = get_server_sockets()
     ic(server_sockets)
     for socket in server_sockets:
@@ -276,9 +297,9 @@ def list_all_sessions(
     *,
     servers: None | tuple[str, ...],
     only_detached: bool,
-):
+) -> Iterator[tuple[str, str]]:
     if not servers:
-        servers = get_tmux_server_names()
+        servers = tuple(get_tmux_server_names())
     for index, server in enumerate(servers):
         ic(index, server)
         for line in list_tmux(
@@ -299,7 +320,7 @@ def _attach_session(
 ) -> None:
     if line.endswith("(attached)"):
         return
-    session_target = line.split(":")[0].split(" ")[-1]
+    session_target = _exact(line.split(":")[0].split(" ")[-1])
     attach_args = ("-L", server, "attach", "-t", session_target)
     if ic.enabled:
         eprint("attaching: tmux", " ".join(attach_args))
@@ -318,6 +339,35 @@ def _attach_session(
         _tmux(*attach_args, _fg=True)
 
 
+def _attach_servers(
+    servers: list[str],
+    *,
+    prefix: None | str,
+    reverse: bool,
+    simulate: bool,
+    all_at_once: bool,
+) -> None:
+    if reverse:
+        servers = list(reversed(servers))
+    ic(servers)
+    for server in servers:
+        if prefix is not None and not server.startswith(prefix):
+            continue
+        for line in list_tmux(
+            server_name=server,
+            show_command=False,
+            only_detached=True,
+            only_attached=False,
+        ):
+            icp(server, line)
+            _attach_session(
+                server=server,
+                line=line,
+                all_at_once=all_at_once,
+                simulate=simulate,
+            )
+
+
 @click.group(no_args_is_help=True, cls=AHGroup)
 @click_add_options(click_global_options)
 @click.pass_context
@@ -332,7 +382,7 @@ def cli(
     # imported MultiPaneSession, and a long-lived server writing to sockets
     # must keep SIGPIPE ignored or the first client hangup kills it.
     signal(SIGPIPE, SIG_DFL)
-    tty, verbose = tvic(
+    tvic(
         ctx=ctx,
         verbose=verbose,
         verbose_inf=verbose_inf,
@@ -340,13 +390,9 @@ def cli(
     )
 
 
-@cli.command()
+@cli.command(context_settings={"ignore_unknown_options": True})
 @click.argument("server_name", type=str)
-@click.argument(
-    "arguments",
-    type=str,
-    nargs=-1,
-)
+@click.argument("arguments", type=click.UNPROCESSED, nargs=-1)
 @click_add_options(click_global_options)
 @click.pass_context
 def run(
@@ -357,13 +403,9 @@ def run(
     dict_output: bool,
     verbose: bool = False,
 ) -> None:
-    tty, verbose = tvic(
-        ctx=ctx,
-        verbose=verbose,
-        verbose_inf=verbose_inf,
-        ic=ic,
-    )
-
+    """Starts a detached session on SERVER_NAME: tmux new-session -d
+    ARGUMENTS."""
+    tvic(ctx=ctx, verbose=verbose, verbose_inf=verbose_inf, ic=ic)
     launch_tmux(
         server_name=server_name,
         arguments=arguments,
@@ -379,45 +421,16 @@ def _in_tmux(
     dict_output: bool,
     verbose: bool = False,
 ) -> None:
-    try:
-        in_tmux()
-    except ValueError:
-        eprint("Error: not in tmux")
+    """Exits 1 outside tmux."""
+    tvic(ctx=ctx, verbose=verbose, verbose_inf=verbose_inf, ic=ic)
+    if not in_tmux():
+        eprint("not in tmux")
         sys.exit(1)
+    print(os.environ["TMUX"])
 
 
-@cli.command("list")
-@click.argument(
-    "server_names",
-    type=str,
-    nargs=-1,
-)
-@click.option("--detached", is_flag=True)
-@click_add_options(click_global_options)
-@click.pass_context
-def alias_list_ls(
-    ctx: click.Context,
-    server_names: tuple[str, ...],
-    detached: bool,
-    verbose_inf: bool,
-    dict_output: bool,
-    verbose: bool = False,
-) -> None:
-    ctx.invoke(
-        ls,
-        server_names=server_names,
-        verbose=verbose,
-        verbose_inf=verbose_inf,
-        detached=detached,
-    )
-
-
-@cli.command()
-@click.argument(
-    "server_names",
-    type=str,
-    nargs=-1,
-)
+@cli.command("ls")
+@click.argument("server_names", type=str, nargs=-1)
 @click.option("--detached", is_flag=True)
 @click_add_options(click_global_options)
 @click.pass_context
@@ -429,127 +442,70 @@ def ls(
     dict_output: bool,
     verbose: bool = False,
 ) -> None:
-    tty, verbose = tvic(
-        ctx=ctx,
-        verbose=verbose,
-        verbose_inf=verbose_inf,
-        ic=ic,
-    )
-
-    if server_names:
-        iterator = server_names
-    else:
-        iterator = get_tmux_server_names()
-
+    """Lists the sessions of SERVER_NAMES, or of every running server."""
+    tvic(ctx=ctx, verbose=verbose, verbose_inf=verbose_inf, ic=ic)
     for server, line in list_all_sessions(
-        servers=iterator,
+        servers=server_names,
         only_detached=detached,
     ):
         print({server: (server, line)} if dict_output else (server, line), flush=True)
 
 
+cli.add_command(ls, "list")
+
+
 @cli.command()
-@click.argument(
-    "server_names",
-    type=str,
-    nargs=-1,
-)
+@click.argument("server_names", type=str, nargs=-1)
 @click.option("--reverse", is_flag=True)
 @click.option("--simulate", is_flag=True)
-@click.option(
-    "--all",
-    "all_at_once",
-    is_flag=True,
-)
+@click.option("--all", "all_at_once", is_flag=True)
 @click_add_options(click_global_options)
 @click.pass_context
 def attach(
     ctx: click.Context,
     server_names: tuple[str, ...],
-    verbose_inf: bool,
-    dict_output: bool,
     reverse: bool,
     simulate: bool,
     all_at_once: bool,
+    verbose_inf: bool,
+    dict_output: bool,
     verbose: bool = False,
 ) -> None:
-    tty, verbose = tvic(
-        ctx=ctx,
-        verbose=verbose,
-        verbose_inf=verbose_inf,
-        ic=ic,
+    """Attaches each detached session of SERVER_NAMES, or of every running
+    server, one after another, or with --all each in its own xterm."""
+    tvic(ctx=ctx, verbose=verbose, verbose_inf=verbose_inf, ic=ic)
+    _attach_servers(
+        list(server_names or get_tmux_server_names()),
+        prefix=None,
+        reverse=reverse,
+        simulate=simulate,
+        all_at_once=all_at_once,
     )
 
-    if server_names:
-        iterator = server_names
-    else:
-        iterator = get_tmux_server_names()
 
-    _iterator = list(iterator)
-    ic(_iterator)
-
-    if reverse:
-        _iterator = list(reversed(_iterator))
-        ic(_iterator)
-
-    for index, server in enumerate(_iterator):
-        ic(index, server)
-        for line in list_tmux(
-            server_name=server,
-            show_command=False,
-            only_detached=True,
-            only_attached=False,
-        ):
-            ic(line)
-            _attach_session(
-                server=server,
-                line=line,
-                all_at_once=all_at_once,
-                simulate=simulate,
-            )
-
-
-@cli.command()
-@click.argument(
-    "prefix",
-    type=str,
-    nargs=1,
-)
+@cli.command("attach-prefix")
+@click.argument("prefix", type=str)
 @click.option("--reverse", is_flag=True)
 @click.option("--simulate", is_flag=True)
-@click.option(
-    "--all",
-    "all_at_once",
-    is_flag=True,
-)
+@click.option("--all", "all_at_once", is_flag=True)
 @click_add_options(click_global_options)
 @click.pass_context
 def attach_prefix(
     ctx: click.Context,
     prefix: str,
-    verbose_inf: bool,
-    dict_output: bool,
     reverse: bool,
     simulate: bool,
     all_at_once: bool,
+    verbose_inf: bool,
+    dict_output: bool,
     verbose: bool = False,
 ) -> None:
-    tty, verbose = tvic(
-        ctx=ctx,
-        verbose=verbose,
-        verbose_inf=verbose_inf,
-        ic=ic,
+    """attach, for the running servers whose name starts with PREFIX."""
+    tvic(ctx=ctx, verbose=verbose, verbose_inf=verbose_inf, ic=ic)
+    _attach_servers(
+        list(get_tmux_server_names()),
+        prefix=prefix,
+        reverse=reverse,
+        simulate=simulate,
+        all_at_once=all_at_once,
     )
-
-    for server, line in list_all_sessions(servers=None, only_detached=True):
-        if not server.startswith(prefix):
-            continue
-        if not line:
-            continue
-        icp(server, line)
-        _attach_session(
-            server=server,
-            line=line,
-            all_at_once=all_at_once,
-            simulate=simulate,
-        )
