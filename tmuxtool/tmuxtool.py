@@ -281,6 +281,12 @@ def _not_running(e: hs.ErrorReturnCode_1) -> bool:
     return b"no server running" in e.stderr or b"error connecting to" in e.stderr
 
 
+def _no_sessions(e: hs.ErrorReturnCode_1) -> bool:
+    # a server kept running with no session, as exit-empty off does, answers
+    # list-panes -a with this
+    return b"no current target" in e.stderr
+
+
 def _pane_states(server_name: str) -> list[tuple[str, None | int]]:
     """The session of each pane of server_name, with the status its command
     exited with, None while it runs or until tmux has that status; a signal
@@ -297,7 +303,7 @@ def _pane_states(server_name: str) -> list[tuple[str, None | int]]:
             )
         ).splitlines()
     except hs.ErrorReturnCode_1 as e:
-        if _not_running(e):
+        if _not_running(e) or _no_sessions(e):
             return []
         raise
     states: list[tuple[str, None | int]] = []
