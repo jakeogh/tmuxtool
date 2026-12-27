@@ -161,7 +161,8 @@ def stop_session(server_name: str, session_name: str, timeout: float = 10.0) -> 
         )
     ).splitlines()
     for pane in panes:
-        dead, pid = pane.split()
+        # a dead pane has no pid in some tmux versions
+        dead, _, pid = pane.partition(" ")
         if dead == "1":
             continue
         try:
