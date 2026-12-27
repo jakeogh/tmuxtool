@@ -1,21 +1,20 @@
 #!/usr/bin/env python3
 
-import logging
 import os
 import shlex
 import sys
+import time
 from collections.abc import Iterator
 from pathlib import Path
 from signal import SIG_DFL
 from signal import SIGPIPE
 from signal import signal
+from typing import NamedTuple
 
 import click
 import hs
 import psutil
 from asserttool import ic
-from asserttool import icp
-from asserttool import maxone
 from click_auto_help import AHGroup
 from clicktool import click_add_options
 from clicktool import click_global_options
@@ -205,6 +204,10 @@ class MultiPaneSession:
         return False
 
 
+def _not_running(e: hs.ErrorReturnCode_1) -> bool:
+    return b"no server running" in e.stderr or b"error connecting to" in e.stderr
+
+
 def _session_states(server_name: str) -> tuple[set[str], set[str]]:
     """The sessions of server_name with a pane whose command still runs,
     and those with a pane kept open after its command exited."""
@@ -220,7 +223,7 @@ def _session_states(server_name: str) -> tuple[set[str], set[str]]:
             )
         ).splitlines()
     except hs.ErrorReturnCode_1 as e:
-        if b"no server running" in e.stderr or b"error connecting to" in e.stderr:
+        if _not_running(e):
             return set(), set()
         raise
     live: set[str] = set()
@@ -267,46 +270,6 @@ def launch_tmux(
     )
 
 
-def list_tmux(
-    *,
-    server_name: str,
-    show_command: bool,
-    only_detached: bool,
-    only_attached: bool,
-) -> Iterator[str]:
-    ic(server_name)
-    maxone([only_attached, only_detached])
-
-    if show_command:
-        logging.basicConfig(level=logging.INFO)
-
-    tmux_command = hs.Command("tmux")
-    tmux_command.bake(
-        "-L",
-        server_name,
-        "list-sessions",
-        "-F",
-        "#{session_created} #{session_name}: #{session_windows} windows (created #{t:session_created})#{?session_grouped, (group ,}#{session_group}#{?session_grouped,),} #{pane_title} #{?session_attached,(attached),}",
-    )
-    if only_detached:
-        tmux_command.bake("-f", "#{==:#{session_attached},0}")
-    elif only_attached:
-        tmux_command.bake("-f", "#{session_attached}")
-
-    try:
-        _results = str(tmux_command()).splitlines()
-    except hs.ErrorReturnCode_1 as e:
-        # a named server that is not running has no sessions
-        if b"no server running" in e.stderr or b"error connecting to" in e.stderr:
-            return
-        raise
-    for _result in _results:
-        if not _result:
-            continue
-        ic(_result)
-        yield _result
-
-
 def get_server_pids() -> list[int]:
     return [
         proc.info["pid"]
@@ -332,79 +295,117 @@ def get_tmux_server_names() -> Iterator[str]:
         yield Path(socket).name
 
 
-def list_all_sessions(
-    *,
-    servers: None | tuple[str, ...],
-    only_detached: bool,
-) -> Iterator[tuple[str, str]]:
-    if not servers:
-        servers = tuple(get_tmux_server_names())
-    for index, server in enumerate(servers):
-        ic(index, server)
-        for line in list_tmux(
-            server_name=server,
-            show_command=False,
-            only_detached=only_detached,
-            only_attached=False,
-        ):
-            yield server, line
+class Session(NamedTuple):
+    server: str
+    name: str
+    created: int
+    attached: bool
+    # a pane's command still runs; false once every one has exited
+    running: bool
 
 
-def _attach_session(
-    *,
-    server: str,
-    line: str,
-    all_at_once: bool,
-    simulate: bool,
-) -> None:
-    if line.endswith("(attached)"):
-        return
-    session_target = _exact(line.split(":")[0].split(" ")[-1])
-    attach_args = ("-L", server, "attach", "-t", session_target)
-    if ic.enabled:
-        eprint("attaching: tmux", " ".join(attach_args))
-    if simulate:
-        return
-    if all_at_once:
-        # a user closing the attach xterm is not an error
-        hs.Command("/usr/bin/xterm")(
-            "-e",
-            "tmux",
-            *attach_args,
-            _bg=True,
-            _bg_exc=False,
+def sessions(server_name: str) -> list[Session]:
+    """The sessions of server_name, oldest first; none when it is not
+    running."""
+    try:
+        lines = str(
+            _tmux(
+                "-L",
+                server_name,
+                "list-sessions",
+                "-F",
+                "#{session_created}\t#{session_attached}\t#{session_name}",
+            )
+        ).splitlines()
+    except hs.ErrorReturnCode_1 as e:
+        if _not_running(e):
+            return []
+        raise
+    live, _ = _session_states(server_name)
+    found = []
+    for line in lines:
+        created, attached, name = line.split("\t", 2)
+        found.append(
+            Session(server_name, name, int(created), attached != "0", name in live)
         )
-    else:
-        _tmux(*attach_args, _fg=True)
+    return sorted(found, key=lambda session: (session.created, session.name))
 
 
-def _attach_servers(
-    servers: list[str],
+def _running_servers(server_names: tuple[str, ...]) -> list[str]:
+    """server_names, each of which must be running, or every running
+    server."""
+    running = sorted(get_tmux_server_names())
+    for name in server_names:
+        if name not in running:
+            raise click.ClickException(f"no running tmux server {name}")
+    return list(server_names) or running
+
+
+def _chosen(names: tuple[str, ...]) -> list[Session]:
+    """The sessions attach goes through for NAMES, as its help says."""
+    servers = sorted(get_tmux_server_names())
+    every = [session for server in servers for session in sessions(server)]
+    if not names:
+        return [session for session in every if not session.attached]
+    chosen: dict[Session, None] = {}
+    for name in names:
+        if name in servers:
+            found = [_ for _ in every if _.server == name and not _.attached]
+        else:
+            found = [_ for _ in every if _.name == name] or [
+                _ for _ in every if name in _.name and not _.attached
+            ]
+            if not found:
+                raise click.ClickException(
+                    f"no running tmux server or session matches {name}"
+                )
+        chosen.update(dict.fromkeys(found))
+    return list(chosen)
+
+
+def _attach_all(
+    chosen: list[Session],
     *,
-    prefix: None | str,
     reverse: bool,
     simulate: bool,
     all_at_once: bool,
 ) -> None:
-    if reverse:
-        servers = list(reversed(servers))
-    ic(servers)
-    for server in servers:
-        if prefix is not None and not server.startswith(prefix):
+    if not chosen:
+        raise click.ClickException("nothing to attach: each session found is attached")
+    for session in reversed(chosen) if reverse else chosen:
+        attach_args = ("-L", session.server, "attach", "-t", _exact(session.name))
+        if simulate or ic.enabled:
+            eprint(shlex.join(("tmux", *attach_args)))
+        if simulate:
             continue
-        for line in list_tmux(
-            server_name=server,
-            show_command=False,
-            only_detached=True,
-            only_attached=False,
-        ):
-            icp(server, line)
-            _attach_session(
-                server=server,
-                line=line,
-                all_at_once=all_at_once,
-                simulate=simulate,
+        # a job can end while an earlier session is attached
+        if not session_exists(session.server, session.name):
+            eprint(f"gone: {session.server} {session.name}")
+            continue
+        if all_at_once:
+            # a user closing the attach xterm is not an error
+            hs.Command("/usr/bin/xterm")(
+                "-e",
+                "tmux",
+                *attach_args,
+                _bg=True,
+                _bg_exc=False,
             )
+        else:
+            _tmux(*attach_args, _fg=True)
+
+
+def _line(session: Session) -> str:
+    created = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(session.created))
+    fields = [
+        session.server,
+        session.name,
+        "running" if session.running else "exited",
+        created,
+    ]
+    if session.attached:
+        fields.append("attached")
+    return " ".join(fields)
 
 
 @click.group(no_args_is_help=True, cls=AHGroup)
@@ -481,20 +482,22 @@ def ls(
     dict_output: bool,
     verbose: bool = False,
 ) -> None:
-    """Lists the sessions of SERVER_NAMES, or of every running server."""
+    """Lists the sessions of SERVER_NAMES, or of every running server, oldest
+    first, one a line: server, session, running or exited, when it started,
+    and attached when a client shows it."""
     tvic(ctx=ctx, verbose=verbose, verbose_inf=verbose_inf, ic=ic)
-    for server, line in list_all_sessions(
-        servers=server_names,
-        only_detached=detached,
-    ):
-        print({server: (server, line)} if dict_output else (server, line), flush=True)
+    for server in _running_servers(server_names):
+        for session in sessions(server):
+            if detached and session.attached:
+                continue
+            print(session._asdict() if dict_output else _line(session), flush=True)
 
 
 cli.add_command(ls, "list")
 
 
 @cli.command()
-@click.argument("server_names", type=str, nargs=-1)
+@click.argument("names", type=str, nargs=-1)
 @click.option("--reverse", is_flag=True)
 @click.option("--simulate", is_flag=True)
 @click.option("--all", "all_at_once", is_flag=True)
@@ -502,7 +505,7 @@ cli.add_command(ls, "list")
 @click.pass_context
 def attach(
     ctx: click.Context,
-    server_names: tuple[str, ...],
+    names: tuple[str, ...],
     reverse: bool,
     simulate: bool,
     all_at_once: bool,
@@ -510,12 +513,14 @@ def attach(
     dict_output: bool,
     verbose: bool = False,
 ) -> None:
-    """Attaches each detached session of SERVER_NAMES, or of every running
-    server, one after another, or with --all each in its own xterm."""
+    """Attaches sessions one after another, the next when you detach, or
+    with --all each in its own xterm. A NAME that is a running server
+    stands for its detached sessions; one that is a session's name, as ls
+    prints it, for that session; any other for the detached sessions whose
+    name contains it. With no NAMES, every detached session."""
     tvic(ctx=ctx, verbose=verbose, verbose_inf=verbose_inf, ic=ic)
-    _attach_servers(
-        list(server_names or get_tmux_server_names()),
-        prefix=None,
+    _attach_all(
+        _chosen(names),
         reverse=reverse,
         simulate=simulate,
         all_at_once=all_at_once,
@@ -539,11 +544,14 @@ def attach_prefix(
     dict_output: bool,
     verbose: bool = False,
 ) -> None:
-    """attach, for the running servers whose name starts with PREFIX."""
+    """attach, for the detached sessions of the running servers whose name
+    starts with PREFIX."""
     tvic(ctx=ctx, verbose=verbose, verbose_inf=verbose_inf, ic=ic)
-    _attach_servers(
-        list(get_tmux_server_names()),
-        prefix=prefix,
+    servers = [_ for _ in sorted(get_tmux_server_names()) if _.startswith(prefix)]
+    if not servers:
+        raise click.ClickException(f"no running tmux server starts with {prefix}")
+    _attach_all(
+        [_ for server in servers for _ in sessions(server) if not _.attached],
         reverse=reverse,
         simulate=simulate,
         all_at_once=all_at_once,
@@ -566,7 +574,7 @@ def kill_dead(
     """Kills the sessions of SERVER_NAMES, or of every running server,
     whose commands have all exited, and prints each one."""
     tvic(ctx=ctx, verbose=verbose, verbose_inf=verbose_inf, ic=ic)
-    for server in server_names or tuple(get_tmux_server_names()):
+    for server in _running_servers(server_names):
         for name in dead_sessions(server):
             print(server, name, flush=True)
             if not simulate:
