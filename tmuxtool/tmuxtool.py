@@ -2,13 +2,13 @@
 
 import os
 import shlex
+import signal
 import sys
 import time
 from collections.abc import Iterator
 from pathlib import Path
 from signal import SIG_DFL
 from signal import SIGPIPE
-from signal import signal
 from typing import NamedTuple
 
 import click
@@ -142,6 +142,42 @@ def start_session(
     return True
 
 
+def stop_session(server_name: str, session_name: str, timeout: float = 10.0) -> None:
+    """Sends SIGTERM to each running command of session_name on server_name,
+    waits for them to exit, and closes the session with any pane still held
+    open. Nothing to do when there is no such session."""
+    if not session_exists(server_name, session_name):
+        return
+    panes = str(
+        _tmux(
+            "-L",
+            server_name,
+            "list-panes",
+            "-s",
+            "-t",
+            _exact(session_name),
+            "-F",
+            "#{pane_dead} #{pane_pid}",
+        )
+    ).splitlines()
+    for pane in panes:
+        dead, pid = pane.split()
+        if dead == "1":
+            continue
+        try:
+            os.kill(int(pid), signal.SIGTERM)
+        except ProcessLookupError:
+            # it exited between the listing and the signal
+            pass
+    deadline = time.monotonic() + timeout
+    while _exit_statuses(server_name).get(session_name, 0) is None:
+        if time.monotonic() > deadline:
+            raise TimeoutError(f"{server_name} {session_name} still runs after SIGTERM")
+        time.sleep(0.1)
+    if session_exists(server_name, session_name):
+        _tmux("-L", server_name, "kill-session", "-t", _exact(session_name))
+
+
 class MultiPaneSession:
     """A tmux session where each added command gets a window of its own,
     kept open when the command fails:
@@ -246,7 +282,8 @@ def _not_running(e: hs.ErrorReturnCode_1) -> bool:
 
 def _pane_states(server_name: str) -> list[tuple[str, None | int]]:
     """The session of each pane of server_name, with the status its command
-    exited with, None while it runs; a signal counts as 128 and its number."""
+    exited with, None while it runs or until tmux has that status; a signal
+    counts as 128 and its number."""
     try:
         panes = str(
             _tmux(
@@ -265,7 +302,8 @@ def _pane_states(server_name: str) -> list[tuple[str, None | int]]:
     states: list[tuple[str, None | int]] = []
     for pane in panes:
         dead, status, signal_number, name = pane.split("\t", 3)
-        if dead != "1":
+        # a pane can be dead a moment before tmux has its exit status
+        if dead != "1" or not (status or signal_number):
             states.append((name, None))
         elif signal_number:
             states.append((name, 128 + int(signal_number)))
@@ -485,7 +523,7 @@ def cli(
     # this at import time changed the disposition in every process that
     # imported MultiPaneSession, and a long-lived server writing to sockets
     # must keep SIGPIPE ignored or the first client hangup kills it.
-    signal(SIGPIPE, SIG_DFL)
+    signal.signal(SIGPIPE, SIG_DFL)
     tvic(
         ctx=ctx,
         verbose=verbose,
