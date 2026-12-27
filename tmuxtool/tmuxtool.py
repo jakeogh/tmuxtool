@@ -23,6 +23,8 @@ from eprint import eprint
 
 # a pane whose command fails stays open, so its last output can be read
 REMAIN_ON_EXIT = "failed"
+# a session's note, shown after it in ls: what it is for, not part of its name
+NOTE_OPTION = "@tmuxtool-note"
 # a held pane stays open however its command exits, saying how, until Enter
 # closes it
 HELD_FORMAT = (
@@ -129,14 +131,19 @@ def start_session(
     *command: str,
     log: None | Path = None,
     hold: bool = False,
+    note: None | str = None,
 ) -> bool:
     """Runs command in a new detached session on server_name, its pane kept
     open if command fails, or with hold however it exits, until Enter closes
-    it; its output appended to log when given. False when the session already
-    exists."""
+    it; its output appended to log when given, and note shown after it in ls.
+    False when the session already exists."""
     if session_exists(server_name, session_name):
         return False
     window = _new_window_id(server_name, "new-session", "-d", "-s", session_name)
+    if note is not None:
+        # without -w, a session option, set on the session holding window;
+        # set-option takes no =name target
+        _tmux("-L", server_name, "set-option", "-t", window, NOTE_OPTION, note)
     _prepare_window(server_name, window, log, hold)
     _fill_window(server_name, window, command)
     return True
@@ -409,6 +416,8 @@ class Session(NamedTuple):
     attached: bool
     # the highest status its panes' commands exited with, None while one runs
     exit_status: None | int
+    # what start_session was told the session is for, or ""
+    note: str
 
 
 def sessions(server_name: str) -> list[Session]:
@@ -421,7 +430,14 @@ def sessions(server_name: str) -> list[Session]:
                 server_name,
                 "list-sessions",
                 "-F",
-                "#{session_created}\t#{session_attached}\t#{session_name}",
+                "\t".join(
+                    (
+                        "#{session_created}",
+                        "#{session_attached}",
+                        "#{session_name}",
+                        f"#{{{NOTE_OPTION}}}",
+                    )
+                ),
             )
         ).splitlines()
     except hs.ErrorReturnCode_1 as e:
@@ -431,10 +447,15 @@ def sessions(server_name: str) -> list[Session]:
     statuses = _exit_statuses(server_name)
     found = []
     for line in lines:
-        created, attached, name = line.split("\t", 2)
+        created, attached, name, note = line.split("\t", 3)
         found.append(
             Session(
-                server_name, name, int(created), attached != "0", statuses.get(name)
+                server_name,
+                name,
+                int(created),
+                attached != "0",
+                statuses.get(name),
+                note,
             )
         )
     return sorted(found, key=lambda session: (session.created, session.name))
@@ -514,6 +535,8 @@ def _line(session: Session) -> str:
     ]
     if session.attached:
         fields.append("attached")
+    if session.note:
+        fields.append(session.note)
     return " ".join(fields)
 
 
@@ -594,7 +617,8 @@ def ls(
 ) -> None:
     """Lists the sessions of SERVER_NAMES, or of every running server, oldest
     first, one a line: server, session, running or exited, when it started,
-    and attached when a client shows it."""
+    attached when a client shows it, and last the session's note, what it is
+    for, when it has one."""
     tvic(ctx=ctx, verbose=verbose, verbose_inf=verbose_inf, ic=ic)
     for server in _running_servers(server_names):
         for session in sessions(server):
