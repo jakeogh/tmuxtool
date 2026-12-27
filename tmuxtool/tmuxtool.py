@@ -23,6 +23,23 @@ from eprint import eprint
 
 # a pane whose command fails stays open, so its last output can be read
 REMAIN_ON_EXIT = "failed"
+# a held pane stays open however its command exits, saying how, until Enter
+# closes it
+HELD_FORMAT = (
+    "#{?pane_dead_signal,killed by signal #{pane_dead_signal},"
+    "exited #{pane_dead_status}} at #{t:pane_dead_time}, Enter closes it"
+)
+# Enter in a dead pane closes it and goes on to a live pane's program
+CLOSE_ON_ENTER = (
+    "bind-key",
+    "-n",
+    "Enter",
+    "if-shell",
+    "-F",
+    "#{pane_dead}",
+    "kill-pane",
+    "send-keys Enter",
+)
 # keeps a new session alive until its pane is respawned with the command
 PLACEHOLDER = ("sleep", "infinity")
 
@@ -51,7 +68,12 @@ def session_exists(server_name: str, session_name: str) -> bool:
     return True
 
 
-def _prepare_window(server_name: str, window: str, log: None | Path) -> None:
+def _prepare_window(
+    server_name: str,
+    window: str,
+    log: None | Path,
+    hold: bool = False,
+) -> None:
     # done while the window holds the placeholder, so a command that exits
     # at once is still kept open and logged
     _tmux(
@@ -62,8 +84,20 @@ def _prepare_window(server_name: str, window: str, log: None | Path) -> None:
         "-t",
         window,
         "remain-on-exit",
-        REMAIN_ON_EXIT,
+        "on" if hold else REMAIN_ON_EXIT,
     )
+    if hold:
+        _tmux(
+            "-L",
+            server_name,
+            "set-option",
+            "-w",
+            "-t",
+            window,
+            "remain-on-exit-format",
+            HELD_FORMAT,
+        )
+        _tmux("-L", server_name, *CLOSE_ON_ENTER)
     if log is not None:
         log.parent.mkdir(parents=True, exist_ok=True)
         _tmux(
@@ -94,14 +128,16 @@ def start_session(
     session_name: str,
     *command: str,
     log: None | Path = None,
+    hold: bool = False,
 ) -> bool:
     """Runs command in a new detached session on server_name, its pane kept
-    open if command fails, its output appended to log when given. False when
-    the session already exists."""
+    open if command fails, or with hold however it exits, until Enter closes
+    it; its output appended to log when given. False when the session already
+    exists."""
     if session_exists(server_name, session_name):
         return False
     window = _new_window_id(server_name, "new-session", "-d", "-s", session_name)
-    _prepare_window(server_name, window, log)
+    _prepare_window(server_name, window, log, hold)
     _fill_window(server_name, window, command)
     return True
 
@@ -208,9 +244,9 @@ def _not_running(e: hs.ErrorReturnCode_1) -> bool:
     return b"no server running" in e.stderr or b"error connecting to" in e.stderr
 
 
-def _session_states(server_name: str) -> tuple[set[str], set[str]]:
-    """The sessions of server_name with a pane whose command still runs,
-    and those with a pane kept open after its command exited."""
+def _pane_states(server_name: str) -> list[tuple[str, None | int]]:
+    """The session of each pane of server_name, with the status its command
+    exited with, None while it runs; a signal counts as 128 and its number."""
     try:
         panes = str(
             _tmux(
@@ -219,32 +255,51 @@ def _session_states(server_name: str) -> tuple[set[str], set[str]]:
                 "list-panes",
                 "-a",
                 "-F",
-                "#{pane_dead} #{session_name}",
+                "#{pane_dead}\t#{pane_dead_status}\t#{pane_dead_signal}\t#{session_name}",
             )
         ).splitlines()
     except hs.ErrorReturnCode_1 as e:
         if _not_running(e):
-            return set(), set()
+            return []
         raise
-    live: set[str] = set()
-    dead: set[str] = set()
+    states: list[tuple[str, None | int]] = []
     for pane in panes:
-        state, name = pane.split(" ", 1)
-        (dead if state == "1" else live).add(name)
-    return live, dead
+        dead, status, signal_number, name = pane.split("\t", 3)
+        if dead != "1":
+            states.append((name, None))
+        elif signal_number:
+            states.append((name, 128 + int(signal_number)))
+        else:
+            states.append((name, int(status)))
+    return states
+
+
+def _exit_statuses(server_name: str) -> dict[str, None | int]:
+    """Each session of server_name with the highest status its panes exited
+    with, None while a pane's command runs."""
+    statuses: dict[str, None | int] = {}
+    for name, status in _pane_states(server_name):
+        if name not in statuses:
+            statuses[name] = status
+        elif statuses[name] is not None:
+            statuses[name] = None if status is None else max(statuses[name], status)
+    return statuses
 
 
 def live_sessions(server_name: str) -> list[str]:
     """The sessions of server_name with a command still running."""
-    live, _ = _session_states(server_name)
-    return sorted(live)
+    return sorted(n for n, s in _exit_statuses(server_name).items() if s is None)
 
 
-def dead_sessions(server_name: str) -> list[str]:
+def dead_sessions(server_name: str, failed: bool = False) -> list[str]:
     """The sessions of server_name whose every pane's command has exited,
-    kept open by remain-on-exit."""
-    live, dead = _session_states(server_name)
-    return sorted(dead - live)
+    kept open by remain-on-exit; with failed, only those where one exited
+    other than 0."""
+    return sorted(
+        name
+        for name, status in _exit_statuses(server_name).items()
+        if status is not None and (status != 0 or not failed)
+    )
 
 
 def launch_tmux(
@@ -253,7 +308,7 @@ def launch_tmux(
     arguments: list[str] | tuple[str, ...],
 ) -> None:
     """tmux new-session -d with arguments on server_name, whose panes stay
-    open when their command fails."""
+    open however their command exits, until Enter closes them."""
     _tmux(
         "-L",
         server_name,
@@ -262,7 +317,14 @@ def launch_tmux(
         "set-option",
         "-g",
         "remain-on-exit",
-        REMAIN_ON_EXIT,
+        "on",
+        ";",
+        "set-option",
+        "-g",
+        "remain-on-exit-format",
+        HELD_FORMAT,
+        ";",
+        *CLOSE_ON_ENTER,
         ";",
         "new-session",
         "-d",
@@ -300,8 +362,8 @@ class Session(NamedTuple):
     name: str
     created: int
     attached: bool
-    # a pane's command still runs; false once every one has exited
-    running: bool
+    # the highest status its panes' commands exited with, None while one runs
+    exit_status: None | int
 
 
 def sessions(server_name: str) -> list[Session]:
@@ -321,12 +383,14 @@ def sessions(server_name: str) -> list[Session]:
         if _not_running(e):
             return []
         raise
-    live, _ = _session_states(server_name)
+    statuses = _exit_statuses(server_name)
     found = []
     for line in lines:
         created, attached, name = line.split("\t", 2)
         found.append(
-            Session(server_name, name, int(created), attached != "0", name in live)
+            Session(
+                server_name, name, int(created), attached != "0", statuses.get(name)
+            )
         )
     return sorted(found, key=lambda session: (session.created, session.name))
 
@@ -400,7 +464,7 @@ def _line(session: Session) -> str:
     fields = [
         session.server,
         session.name,
-        "running" if session.running else "exited",
+        "running" if session.exit_status is None else f"exited {session.exit_status}",
         created,
     ]
     if session.attached:
@@ -444,7 +508,8 @@ def run(
     verbose: bool = False,
 ) -> None:
     """Starts a detached session on SERVER_NAME: tmux new-session -d
-    ARGUMENTS."""
+    ARGUMENTS. Its panes stay open however their command exits, saying how,
+    until Enter closes them."""
     tvic(ctx=ctx, verbose=verbose, verbose_inf=verbose_inf, ic=ic)
     launch_tmux(
         server_name=server_name,
@@ -560,12 +625,16 @@ def attach_prefix(
 
 @cli.command("kill-dead")
 @click.argument("server_names", type=str, nargs=-1)
+@click.option(
+    "--failed", is_flag=True, help="only those where a command exited other than 0"
+)
 @click.option("--simulate", is_flag=True)
 @click_add_options(click_global_options)
 @click.pass_context
 def kill_dead(
     ctx: click.Context,
     server_names: tuple[str, ...],
+    failed: bool,
     simulate: bool,
     verbose_inf: bool,
     dict_output: bool,
@@ -575,7 +644,7 @@ def kill_dead(
     whose commands have all exited, and prints each one."""
     tvic(ctx=ctx, verbose=verbose, verbose_inf=verbose_inf, ic=ic)
     for server in _running_servers(server_names):
-        for name in dead_sessions(server):
+        for name in dead_sessions(server, failed=failed):
             print(server, name, flush=True)
             if not simulate:
                 _tmux("-L", server, "kill-session", "-t", _exact(name))
