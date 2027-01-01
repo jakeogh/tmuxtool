@@ -190,7 +190,7 @@ class MultiPaneSession:
     """A tmux session where each added command gets a window of its own,
     kept open when the command fails:
     with MultiPaneSession("myserver", "mysession") as session:
-        session.add_pane("/usr/bin/greendb", "-c", "config.json", title="db1")
+        session.add_pane("greendb", "-c", "config.json", title="db1")
     """
 
     def __init__(
@@ -394,7 +394,8 @@ def get_server_pids() -> list[int]:
 
 def get_server_sockets() -> set[str]:
     server_pids = get_server_pids()
-    socket_dir = f"/tmp/tmux-{os.getuid()}/"
+    # where tmux itself puts them
+    socket_dir = f"{os.environ.get('TMUX_TMPDIR') or '/tmp'}/tmux-{os.getuid()}/"
     return {
         conn.laddr
         for conn in psutil.net_connections(kind="unix")
@@ -514,7 +515,7 @@ def _attach_all(
             continue
         if all_at_once:
             # a user closing the attach xterm is not an error
-            hs.Command("/usr/bin/xterm")(
+            hs.Command("xterm")(
                 "-e",
                 "tmux",
                 *attach_args,
